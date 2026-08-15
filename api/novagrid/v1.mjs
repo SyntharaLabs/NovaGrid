@@ -231,10 +231,16 @@ function databaseUrlRequiresVerifiedTls(text) {
 function httpsOrigin(text) {
   try {
     const url = new URL(text);
-    return url.protocol === "https:" && url.hostname && url.username === "" && url.password === "" && (url.pathname === "" || url.pathname === "/") && !url.search && !url.hash && url.origin === text;
+    return url.protocol === "https:" && url.hostname && !url.hostname.includes("*") && url.username === "" && url.password === "" && (url.pathname === "" || url.pathname === "/") && !url.search && !url.hash && url.origin === text;
   } catch {
     return false;
   }
+}
+function parseAllowedOrigins(primary, secondary) {
+  if (!httpsOrigin(primary)) fail("INVALID_NOVAGRID_ALLOWED_ORIGIN");
+  if (secondary === void 0) return Object.freeze([primary]);
+  if (!httpsOrigin(secondary) || secondary === primary) fail("INVALID_NOVAGRID_ALLOWED_ORIGIN_SECONDARY");
+  return Object.freeze([primary, secondary]);
 }
 function loadServerlessConfig(lookup = (name) => process.env[name]) {
   if (lookup("NOVAGRID_API_ENABLED") !== "true") fail("DISABLED");
@@ -254,7 +260,7 @@ function loadServerlessConfig(lookup = (name) => process.env[name]) {
   const databaseUrl = required(lookup, "DATABASE_URL_UNPOOLED");
   if (!databaseUrlRequiresVerifiedTls(databaseUrl)) fail("INVALID_DATABASE_URL_UNPOOLED");
   const allowedOrigin = required(lookup, "NOVAGRID_ALLOWED_ORIGIN");
-  if (!httpsOrigin(allowedOrigin)) fail("INVALID_NOVAGRID_ALLOWED_ORIGIN");
+  const allowedOrigins = parseAllowedOrigins(allowedOrigin, lookup("NOVAGRID_ALLOWED_ORIGIN_SECONDARY"));
   const verifier = canonicalBase64(required(lookup, "NOVAGRID_VERIFIER_PUBKEY"), 32, "NOVAGRID_VERIFIER_PUBKEY");
   const verifierKeyId = positiveInteger(lookup, "NOVAGRID_VERIFIER_KEY_ID");
   const configVersion = positiveInteger(lookup, "NOVAGRID_CONFIG_VERSION");
@@ -277,7 +283,7 @@ function loadServerlessConfig(lookup = (name) => process.env[name]) {
     const privateKey = createPrivateKey({ key: secret, format: "der", type: "pkcs8" });
     const actual = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32);
     if (!actual.equals(verifier)) fail("INVALID_SIGNER");
-    return Object.freeze({ rpcUrl, expectedGenesis, databaseUrl, allowedOrigin, verifier, verifierKeyId, configVersion, ruleset, challengeTtlSlots, voucherTtlSlots, authNonceTtlSlots, signingLeaseSlots, runSessionTtlSlots, runAccessHmacKey, ...staticConfig, signDigest: (digest) => sign(null, Buffer.from(digest), privateKey) });
+    return Object.freeze({ rpcUrl, expectedGenesis, databaseUrl, allowedOrigin, allowedOrigins, verifier, verifierKeyId, configVersion, ruleset, challengeTtlSlots, voucherTtlSlots, authNonceTtlSlots, signingLeaseSlots, runSessionTtlSlots, runAccessHmacKey, ...staticConfig, signDigest: (digest) => sign(null, Buffer.from(digest), privateKey) });
   } catch (error) {
     if (error instanceof ServerlessConfigError) throw error;
     fail("INVALID_SIGNER");
@@ -1074,6 +1080,17 @@ var PostgresVoucherIssuer = class {
       throw new TypeError("wallet signature must be 64 bytes");
     const nonce = await this.store.getAuthNonce(id);
     if (!nonce) throw new Error("unknown auth nonce");
+    const expectedMessage = createReadableAuthMessage({
+      config: this.config,
+      player: nonce.player,
+      runId: nonce.runId,
+      run: nonce.run,
+      nonceId: nonce.nonceId,
+      nonce: nonce.nonce,
+      wave: nonce.wave,
+      expiresAtSlot: nonce.expiresAtSlot
+    });
+    if (!same2(expectedMessage, nonce.message)) throw new Error("auth nonce origin or message mismatch");
     if (!this.verifyWalletSignature(nonce.player, nonce.message, sig))
       throw new Error("invalid wallet signature");
     let challenge;
@@ -1497,12 +1514,17 @@ async function createProductionVerifierApi(config, deps = {}) {
   const issuer = createIssuer({ store, context, config: { ...config, waveAmounts }, signDigest: config.signDigest, verifySignature: (digest, signature) => verify2(null, Buffer.from(digest), publicKey, Buffer.from(signature)), verifyWalletSignature: verifyWalletEd25519 });
   return routed(createVerifierApi({ issuer, context }), config);
 }
-var runtimePromise;
+var runtimePromises = /* @__PURE__ */ new Map();
 function getProductionVerifierApi(config) {
-  runtimePromise ??= createProductionVerifierApi(config).catch((error) => {
-    runtimePromise = void 0;
+  const origin = exactHttpsOrigin(config.allowedOrigin);
+  const existing = runtimePromises.get(origin);
+  if (existing) return existing;
+  let runtimePromise;
+  runtimePromise = createProductionVerifierApi(config).catch((error) => {
+    if (runtimePromises.get(origin) === runtimePromise) runtimePromises.delete(origin);
     throw error;
   });
+  runtimePromises.set(origin, runtimePromise);
   return runtimePromise;
 }
 
@@ -1520,6 +1542,17 @@ function send(res, status, body, origin) {
     res.setHeader("vary", "Origin");
   }
   res.end(bytes);
+}
+function sendPreflight(res, origin) {
+  res.statusCode = 204;
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("x-content-type-options", "nosniff");
+  res.setHeader("access-control-allow-origin", origin);
+  res.setHeader("access-control-allow-methods", "POST, OPTIONS");
+  res.setHeader("access-control-allow-headers", "authorization, content-type");
+  res.setHeader("access-control-max-age", "600");
+  res.setHeader("vary", "Origin");
+  res.end();
 }
 async function readLimited(req, limit) {
   const declared = req.headers?.["content-length"];
@@ -1545,20 +1578,41 @@ function classifyRuntimeFailure(error) {
   if (message === "invalid wallet signature") return "AUTH_SIGNATURE_INVALID";
   return String(error?.code || error?.name || "UNKNOWN").toUpperCase().replace(/[^A-Z0-9_]/g, "_").slice(0, 64);
 }
+function selectRequestOrigin(req, allowedOrigins) {
+  const raw = Array.isArray(req.rawHeaders) ? req.rawHeaders : null;
+  if (raw) {
+    const values = [];
+    for (let index = 0; index + 1 < raw.length; index += 2) if (String(raw[index]).toLowerCase() === "origin") values.push(String(raw[index + 1]));
+    if (values.length !== 1) return null;
+    return allowedOrigins.includes(values[0]) ? values[0] : null;
+  }
+  const value = typeof req.headers?.origin === "string" ? req.headers.origin : "";
+  return allowedOrigins.includes(value) ? value : null;
+}
 function createVercelHandler({ loadConfig = loadServerlessConfig, createApi = getProductionVerifierApi, maxBodyBytes = 16384, timeoutMs = 18e3 } = {}) {
   if (typeof createApi !== "function") throw new TypeError("createApi required");
   return async function handler(req, res) {
-    let config;
+    let baseConfig;
     try {
-      config = loadConfig();
+      baseConfig = loadConfig();
     } catch (error) {
       console.error("NOVAGRID_CONFIG_FAIL", String(error?.code || "UNKNOWN").replace(/[^A-Z0-9_]/gi, "_").slice(0, 64));
       return send(res, 503, errorBody("service_unavailable", true));
     }
-    const origin = config.allowedOrigin;
+    const configuredOrigins = Array.isArray(baseConfig.allowedOrigins) ? baseConfig.allowedOrigins : [baseConfig.allowedOrigin];
+    const origin = selectRequestOrigin(req, configuredOrigins);
+    if (!origin) return send(res, 403, errorBody("origin_forbidden"));
+    if (req.method === "OPTIONS") {
+      const requestedMethod = String(req.headers?.["access-control-request-method"] ?? "").toUpperCase();
+      const requestedHeaders = String(req.headers?.["access-control-request-headers"] ?? "").split(",").map((value) => value.trim().toLowerCase()).filter(Boolean);
+      if (requestedMethod !== "POST" || requestedHeaders.some((header) => header !== "authorization" && header !== "content-type")) {
+        return send(res, 403, errorBody("origin_forbidden"));
+      }
+      return sendPreflight(res, origin);
+    }
     if (req.method !== "POST") return send(res, 405, errorBody("method_not_allowed"), origin);
     if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers?.["content-type"] ?? ""))) return send(res, 415, errorBody("unsupported_media_type"), origin);
-    if (req.headers?.origin !== origin) return send(res, 403, errorBody("origin_forbidden"), origin);
+    const config = origin === baseConfig.allowedOrigin ? baseConfig : Object.freeze({ ...baseConfig, allowedOrigin: origin });
     let bytes;
     try {
       bytes = await readLimited(req, maxBodyBytes);
@@ -1585,7 +1639,10 @@ function createVercelHandler({ loadConfig = loadServerlessConfig, createApi = ge
 }
 var vercel_handler_default = createVercelHandler();
 export {
+  PostgresVoucherIssuer,
   classifyRuntimeFailure,
+  createReadableAuthMessage,
   createVercelHandler,
+  parseAllowedOrigins,
   vercel_handler_default as default
 };
