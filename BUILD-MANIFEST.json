@@ -1,0 +1,35 @@
+{
+  "scheme": "novagrid-runtime-build-v3",
+  "files": [
+    {
+      "path": "public/index.html",
+      "sha256": "65ee91ce9a313ab4dfce6d495c4111eddcea5ae58064b50174205bf966cb9976"
+    },
+    {
+      "path": "public/nova-grid-ai.js",
+      "sha256": "70f294719a4a51574308d6bba3642b367b7ff5dcf4131fd0ff4241d8cabb9966"
+    },
+    {
+      "path": "public/browser-production.mjs",
+      "sha256": "8949997abdfaf106b1082dc56f1236a25b32cf30ef44572e9daf47db6dddd91e"
+    },
+    {
+      "path": "public/production-entry.mjs",
+      "sha256": "6e1fd53b26be612eb3841affff616c4f7056742068a1e7d6f9b6ef06596e3348"
+    },
+    {
+      "path": "public/wallet-settlement-runtime.mjs",
+      "sha256": "436981b9751ad8d31915a39cd7b01c79e0ec44fa056502a7049e413cd35f70bd"
+    },
+    {
+      "path": "public/settlement-prepare.browser.mjs",
+      "sha256": "08787d9859bcfc40aa3863d9735ed0e856c9d48cdf3906f38498af3ecfc2c60e"
+    },
+    {
+      "path": "api/novagrid/v1.mjs",
+      "sha256": "2181107e0db164fa2a5ee49f034054aaed98bd11c80ead25e8998d122630256f"
+    }
+  ],
+  "buildHashHex": "4b9a3406a47233497f55aedc4c4d0dc503d56d106754fb7f789d2eeec58e683c",
+  "buildHashBase64": "S5o0BqRyM0l/Va7cTE0NxQPVbRBnVPt/eJ0u7sWOaDw="
+}

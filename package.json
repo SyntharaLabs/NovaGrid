@@ -1,0 +1,16 @@
+{
+  "name": "novagrid-vercel-release",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "dependencies": {
+    "@solana/addresses": "7.0.0",
+    "@solana/rpc": "7.0.0",
+    "pg": "8.16.3"
+  },
+  "devDependencies": {
+    "@solana/web3.js": "1.95.2"
+  }
+}
